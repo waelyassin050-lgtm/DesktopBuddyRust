@@ -1,0 +1,33 @@
+# Rust build & distribution artifacts
+/target/
+/dist/
+Cargo.lock.bak
+*.exe
+*.exe.bak
+*.pdb
+
+# Local secrets & signing keys (NEVER commit!)
+*.pem
+*.key
+*.priv
+*signing_key*
+*private_key*
+.env
+.env.*
+secrets/
+
+# Personal runtime data & logs
+memory.json
+memory.json.tmp
+edge_attach.log
+*.log
+
+# Legacy Cloudflare local config (if present)
+cloud/worker/wrangler.toml
+.wrangler/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
