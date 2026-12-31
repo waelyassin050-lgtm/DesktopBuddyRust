@@ -12,11 +12,11 @@ on:
           - beta
           - stable
       version:
-        description: "Semantic version (e.g. 0.5.0)"
+        description: "Semantic version (X.Y.Z, e.g. 0.4.1)"
         required: true
         type: string
       release_notes:
-        description: "Short release notes"
+        description: "Release notes"
         required: false
         default: "Desktop Buddy release."
         type: string
@@ -26,108 +26,246 @@ permissions:
 
 jobs:
   build-sign-publish:
+    name: Build, Sign, Verify & Publish
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release inputs
+        id: validate
+        shell: pwsh
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          ED25519_PRIVATE_KEY_HEX: ${{ secrets.ED25519_PRIVATE_KEY_HEX }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $channel = "$env:INPUT_CHANNEL".Trim().ToLower()
+          if ($channel -ne "beta" -and $channel -ne "stable") {
+            throw "Invalid channel '$channel'. Must be 'beta' or 'stable'."
+          }
+
+          $version = "$env:INPUT_VERSION".Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$version'. Must be strict SemVer X.Y.Z (no 'v' prefix or suffix)."
+          }
+
+          $keyTrimmed = "$env:ED25519_PRIVATE_KEY_HEX".Trim()
+          if ([string]::IsNullOrWhiteSpace($keyTrimmed)) {
+            throw "ED25519_PRIVATE_KEY_HEX secret is missing. Refusing to build/publish unsigned release."
+          }
+          if ($keyTrimmed -notmatch '^[0-9a-fA-F]{64}$') {
+            throw "ED25519_PRIVATE_KEY_HEX must be exactly 64 hexadecimal characters (32-byte Ed25519 seed)."
+          }
+
+          $tag = if ($channel -eq "beta") { "v$version-beta" } else { "v$version" }
+          $exeName = "desktop_buddy-$version.exe"
+          $manifestName = "manifest-$channel.json"
+
+          "channel=$channel" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "exe_name=$exeName" >> $env:GITHUB_OUTPUT
+          "manifest_name=$manifestName" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Validated inputs: channel=$channel, version=$version, tag=$tag"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check & run unit tests
-        working-directory: DesktopBuddyRust
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           cargo check
+          if ($LASTEXITCODE -ne 0) { throw "cargo check failed" }
           cargo test
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
 
-      - name: Build single standalone Windows release EXE
-        working-directory: DesktopBuddyRust
-        run: cargo build --release
+      - name: Build Windows release executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
       - name: Stage versioned EXE & compute SHA-256
         id: meta
         shell: pwsh
         env:
-          VERSION: ${{ inputs.version }}
-          CHANNEL: ${{ inputs.channel }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
         run: |
-          $tag = if ($env:CHANNEL -eq "beta") { "v$env:VERSION-beta" } else { "v$env:VERSION" }
-          $exeName = "desktop_buddy-$env:VERSION.exe"
-          Copy-Item "DesktopBuddyRust\target\release\desktop_buddy.exe" $exeName -Force
-          $hash = (Get-FileHash -Path $exeName -Algorithm SHA256).Hash.ToLower()
-          $size = (Get-Item -Path $exeName).Length
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "exe_name=$exeName" >> $env:GITHUB_OUTPUT
+          $ErrorActionPreference = "Stop"
+          $sourceExe = "target\release\desktop_buddy.exe"
+          if (-not (Test-Path $sourceExe)) {
+            throw "Expected built executable not found at $sourceExe"
+          }
+
+          Copy-Item -Path $sourceExe -Destination $env:EXE_NAME -Force
+          $size = (Get-Item -Path $env:EXE_NAME).Length
+          $maxBytes = 25 * 1024 * 1024
+          if ($size -le 0 -or $size -gt $maxBytes) {
+            throw "Built executable size ($size bytes) is outside allowed range (1..$maxBytes)."
+          }
+
+          $hash = (Get-FileHash -Path $env:EXE_NAME -Algorithm SHA256).Hash.ToLower()
+          if ($hash -notmatch '^[0-9a-f]{64}$') {
+            throw "Computed SHA-256 hash is malformed."
+          }
+
           "sha256=$hash" >> $env:GITHUB_OUTPUT
           "size=$size" >> $env:GITHUB_OUTPUT
+          Write-Host "Staged $env:EXE_NAME ($size bytes, sha256=$hash)"
+
+      - name: Setup Node.js for Ed25519 signing
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Generate, Ed25519-sign, and self-verify manifest
         shell: pwsh
         env:
           ED25519_PRIVATE_KEY_HEX: ${{ secrets.ED25519_PRIVATE_KEY_HEX }}
           REPO: ${{ github.repository }}
-          CHANNEL: ${{ inputs.channel }}
-          VERSION: ${{ inputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          EXE_NAME: ${{ steps.meta.outputs.exe_name }}
+          CHANNEL: ${{ steps.validate.outputs.channel }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          MANIFEST_NAME: ${{ steps.validate.outputs.manifest_name }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
           SHA256: ${{ steps.meta.outputs.sha256 }}
           FILE_SIZE: ${{ steps.meta.outputs.size }}
+          EXPECTED_PUBKEY_HEX: "3782426191a2fe9c3be46e2c173f78defdce90b20aadef6334875ea34ed8990a"
         run: |
-          if ([string]::IsNullOrEmpty($env:ED25519_PRIVATE_KEY_HEX)) {
-            throw "ED25519_PRIVATE_KEY_HEX secret is missing. Refusing to publish unsigned release."
+          $ErrorActionPreference = "Stop"
+          $scriptPath = Join-Path $env:RUNNER_TEMP "sign_manifest.cjs"
+          try {
+            @'
+          const crypto = require("crypto");
+          const fs = require("fs");
+
+          const repo = process.env.REPO;
+          const ver = process.env.VERSION.trim();
+          const ch = process.env.CHANNEL.trim();
+          const tag = process.env.TAG.trim();
+          const exeName = process.env.EXE_NAME.trim();
+          const manifestName = process.env.MANIFEST_NAME.trim();
+          const sha = process.env.SHA256.trim().toLowerCase();
+          const size = Number(process.env.FILE_SIZE);
+          const expectedPubHex = process.env.EXPECTED_PUBKEY_HEX.trim().toLowerCase();
+
+          if (ch !== "beta" && ch !== "stable") {
+            throw new Error(`Invalid channel: ${ch}`);
           }
-          node -e '
-            const crypto = require("crypto");
-            const fs = require("fs");
-            const repo = process.env.REPO;
-            const ver = process.env.VERSION.trim();
-            const ch = process.env.CHANNEL === "beta" ? "beta" : "stable";
-            const tag = process.env.TAG;
-            const exeName = process.env.EXE_NAME;
-            const sha = process.env.SHA256.toLowerCase();
-            const size = Number(process.env.FILE_SIZE);
-            const downloadUrl = `https://github.com/${repo}/releases/download/${tag}/${exeName}`;
-            const payload = `desktop-buddy-release|${ver}|${ch}|${downloadUrl}|${sha}|${size}`;
-            const seed = Buffer.from(process.env.ED25519_PRIVATE_KEY_HEX.trim(), "hex");
-            if (seed.length !== 32) { throw new Error("ED25519_PRIVATE_KEY_HEX must be 32 bytes (64 hex chars)"); }
-            const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
-            const privKey = crypto.createPrivateKey({ key: Buffer.concat([pkcs8Prefix, seed]), format: "der", type: "pkcs8" });
-            const pubKey = crypto.createPublicKey(privKey);
-            const sig = crypto.sign(null, Buffer.from(payload, "utf8"), privKey).toString("hex");
-            // Self-verify signature BEFORE publishing
-            if (!crypto.verify(null, Buffer.from(payload, "utf8"), pubKey, Buffer.from(sig, "hex"))) {
-              throw new Error("Self-verification of Ed25519 signature FAILED");
+          if (!/^\d+\.\d+\.\d+$/.test(ver)) {
+            throw new Error(`Invalid version: ${ver}`);
+          }
+          if (!/^[0-9a-f]{64}$/.test(sha)) {
+            throw new Error("SHA-256 must be 64 lowercase hex characters.");
+          }
+          if (!Number.isSafeInteger(size) || size <= 0 || size > 25 * 1024 * 1024) {
+            throw new Error(`Invalid file size: ${size}`);
+          }
+
+          const seedHex = (process.env.ED25519_PRIVATE_KEY_HEX || "").trim();
+          if (!/^[0-9a-fA-F]{64}$/.test(seedHex)) {
+            throw new Error("ED25519_PRIVATE_KEY_HEX must be 64 hex characters (32-byte seed).");
+          }
+
+          const seed = Buffer.from(seedHex, "hex");
+          const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+          const privKey = crypto.createPrivateKey({
+            key: Buffer.concat([pkcs8Prefix, seed]),
+            format: "der",
+            type: "pkcs8",
+          });
+          const pubKey = crypto.createPublicKey(privKey);
+          const pubSpkiDer = pubKey.export({ format: "der", type: "spki" });
+          const rawPubHex = pubSpkiDer.subarray(pubSpkiDer.length - 32).toString("hex").toLowerCase();
+
+          if (rawPubHex !== expectedPubHex) {
+            throw new Error("Derived Ed25519 public key does NOT match the embedded key in src/updater.rs.");
+          }
+
+          const downloadUrl = `https://github.com/${repo}/releases/download/${tag}/${exeName}`;
+          const payload = `desktop-buddy-release|${ver}|${ch}|${downloadUrl}|${sha}|${size}`;
+          const sig = crypto.sign(null, Buffer.from(payload, "utf8"), privKey).toString("hex").toLowerCase();
+
+          // Self-verify signature against the embedded public key before publishing
+          const verified = crypto.verify(
+            null,
+            Buffer.from(payload, "utf8"),
+            pubKey,
+            Buffer.from(sig, "hex")
+          );
+          if (!verified) {
+            throw new Error("Ed25519 self-verification FAILED.");
+          }
+          if (!/^[0-9a-f]{128}$/.test(sig)) {
+            throw new Error("Generated Ed25519 signature has unexpected length.");
+          }
+
+          const manifest = {
+            version: ver,
+            channel: ch,
+            download_url: downloadUrl,
+            sha256: sha,
+            file_size: size,
+            signature_ed25519: sig,
+            published_at: new Date().toISOString(),
+            release_notes: process.env.RELEASE_NOTES || "",
+          };
+
+          fs.writeFileSync(manifestName, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          console.log(`Signed and verified ${manifestName} for v${ver} (${ch}) [pubkey match OK].`);
+          '@ | Set-Content -Path $scriptPath -Encoding UTF8
+
+            node $scriptPath
+            if ($LASTEXITCODE -ne 0) { throw "Manifest signing/verification failed." }
+          }
+          finally {
+            if (Test-Path $scriptPath) {
+              Remove-Item -Path $scriptPath -Force -ErrorAction SilentlyContinue
             }
-            const manifest = {
-              version: ver,
-              channel: ch,
-              download_url: downloadUrl,
-              sha256: sha,
-              file_size: size,
-              signature_ed25519: sig,
-              published_at: new Date().toISOString(),
-              release_notes: process.env.RELEASE_NOTES || ""
-            };
-            fs.writeFileSync(`manifest-${ch}.json`, JSON.stringify(manifest, null, 2));
-            console.log(`Signed and verified manifest-${ch}.json for v${ver}`);
-          '
+          }
 
       - name: Publish GitHub Release with EXE and signed manifest
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          CHANNEL: ${{ inputs.channel }}
-          VERSION: ${{ inputs.version }}
-          EXE_NAME: ${{ steps.meta.outputs.exe_name }}
+          TAG: ${{ steps.validate.outputs.tag }}
+          CHANNEL: ${{ steps.validate.outputs.channel }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          MANIFEST_NAME: ${{ steps.validate.outputs.manifest_name }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
-          $manifestFile = "manifest-$env:CHANNEL.json"
-          $exists = gh release view $env:TAG 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG $env:EXE_NAME $manifestFile --clobber
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path $env:EXE_NAME)) { throw "Missing EXE asset: $env:EXE_NAME" }
+          if (-not (Test-Path $env:MANIFEST_NAME)) { throw "Missing manifest asset: $env:MANIFEST_NAME" }
+
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $env:TAG 1>$null 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($releaseExists) {
+            Write-Host "Release $env:TAG already exists; updating assets with --clobber..."
+            gh release upload $env:TAG $env:EXE_NAME $env:MANIFEST_NAME --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
           } else {
-            $flags = @("--title", "Desktop Buddy v$env:VERSION ($env:CHANNEL)", "--notes", "$env:RELEASE_NOTES")
-            if ($env:CHANNEL -eq "beta") { $flags += "--prerelease" }
-            gh release create $env:TAG $env:EXE_NAME $manifestFile @flags
+            $title = "Desktop Buddy v$env:VERSION ($env:CHANNEL)"
+            $notes = if ([string]::IsNullOrWhiteSpace($env:RELEASE_NOTES)) { "Desktop Buddy release v$env:VERSION." } else { $env:RELEASE_NOTES }
+            $flags = @("--title", $title, "--notes", $notes)
+            if ($env:CHANNEL -eq "beta") {
+              $flags += "--prerelease"
+            }
+            Write-Host "Creating GitHub Release $env:TAG..."
+            gh release create $env:TAG $env:EXE_NAME $env:MANIFEST_NAME @flags
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
           }
+
+          Write-Host "Published $env:TAG with $env:EXE_NAME and $env:MANIFEST_NAME."
