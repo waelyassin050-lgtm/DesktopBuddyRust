@@ -124,9 +124,9 @@ jobs:
             throw "Cargo.toml version mismatch after sync: expected '$version', found '$verifyVer'."
           }
 
-          # Update Cargo.lock consistently for the workspace package only (offline)
-          cargo update -p desktop_buddy --offline
-          if ($LASTEXITCODE -ne 0) { throw "cargo update -p desktop_buddy --offline failed" }
+          # Update Cargo.lock consistently for the workspace package only (online; fetches crates.io index on fresh runners)
+          cargo update --package desktop_buddy
+          if ($LASTEXITCODE -ne 0) { throw "cargo update --package desktop_buddy failed" }
 
           # Strictly verify Cargo.lock desktop_buddy package version
           $lock = [System.IO.File]::ReadAllText((Resolve-Path $cargoLockPath).Path)
