@@ -75,6 +75,81 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Synchronize Cargo.toml & Cargo.lock version
+        id: sync_version
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "$env:VERSION".Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$version'. Refusing to modify Cargo.toml."
+          }
+
+          $cargoTomlPath = "Cargo.toml"
+          $cargoLockPath = "Cargo.lock"
+          if (-not (Test-Path $cargoTomlPath)) { throw "Cargo.toml not found at repository root." }
+          if (-not (Test-Path $cargoLockPath)) { throw "Cargo.lock not found at repository root." }
+
+          # Read original [package] version
+          $toml = [System.IO.File]::ReadAllText((Resolve-Path $cargoTomlPath).Path)
+          $pkgMatch = [regex]::Match($toml, '(?ms)^\[package\]\r?\n.*?(?=^\[|\z)')
+          if (-not $pkgMatch.Success) {
+            throw "Could not locate [package] section in Cargo.toml."
+          }
+          $pkgSection = $pkgMatch.Value
+          $verMatch = [regex]::Match($pkgSection, '(?m)^version\s*=\s*"([^"]+)"\s*$')
+          if (-not $verMatch.Success) {
+            throw "Could not locate version field inside [package] section of Cargo.toml."
+          }
+          $origVersion = $verMatch.Groups[1].Value
+          "orig_version=$origVersion" >> $env:GITHUB_OUTPUT
+
+          # Replace ONLY the [package] version field
+          $newPkgSection = [regex]::Replace(
+            $pkgSection,
+            '(?m)^version\s*=\s*"[^"]+"\s*$',
+            "version = `"$version`"",
+            1
+          )
+          $newToml = $toml.Substring(0, $pkgMatch.Index) + $newPkgSection + $toml.Substring($pkgMatch.Index + $pkgMatch.Length)
+          [System.IO.File]::WriteAllText((Resolve-Path $cargoTomlPath).Path, $newToml, [System.Text.UTF8Encoding]::new($false))
+
+          # Strictly verify Cargo.toml [package] version
+          $verifyToml = [System.IO.File]::ReadAllText((Resolve-Path $cargoTomlPath).Path)
+          $verifyPkg = [regex]::Match($verifyToml, '(?ms)^\[package\]\r?\n.*?(?=^\[|\z)').Value
+          $verifyVer = [regex]::Match($verifyPkg, '(?m)^version\s*=\s*"([^"]+)"\s*$').Groups[1].Value
+          if ($verifyVer -ne $version) {
+            throw "Cargo.toml version mismatch after sync: expected '$version', found '$verifyVer'."
+          }
+
+          # Update Cargo.lock consistently for the workspace package only (offline)
+          cargo update -p desktop_buddy --offline
+          if ($LASTEXITCODE -ne 0) { throw "cargo update -p desktop_buddy --offline failed" }
+
+          # Strictly verify Cargo.lock desktop_buddy package version
+          $lock = [System.IO.File]::ReadAllText((Resolve-Path $cargoLockPath).Path)
+          $lockMatch = [regex]::Match($lock, '(?m)^\[\[package\]\]\r?\nname\s*=\s*"desktop_buddy"\r?\nversion\s*=\s*"([^"]+)"')
+          if (-not $lockMatch.Success) {
+            throw "Could not locate desktop_buddy package entry in Cargo.lock."
+          }
+          $lockVer = $lockMatch.Groups[1].Value
+          if ($lockVer -ne $version) {
+            throw "Cargo.lock version mismatch after sync: expected '$version', found '$lockVer'."
+          }
+
+          # Strictly verify Cargo metadata agrees
+          $metaJson = cargo metadata --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+          $meta = $metaJson | ConvertFrom-Json
+          $pkgMeta = $meta.packages | Where-Object { $_.name -eq "desktop_buddy" } | Select-Object -First 1
+          if (-not $pkgMeta -or $pkgMeta.version -ne $version) {
+            throw "cargo metadata version mismatch: expected '$version', found '$($pkgMeta.version)'."
+          }
+
+          Write-Host "Synchronized version: $origVersion -> $version (Cargo.toml, Cargo.lock, cargo metadata verified)"
+
       - name: Check & run unit tests
         shell: pwsh
         run: |
@@ -118,6 +193,35 @@ jobs:
           "sha256=$hash" >> $env:GITHUB_OUTPUT
           "size=$size" >> $env:GITHUB_OUTPUT
           Write-Host "Staged $env:EXE_NAME ($size bytes, sha256=$hash)"
+
+      - name: Verify compiled binary reports exact release version
+        shell: pwsh
+        env:
+          EXE_NAME: ${{ steps.validate.outputs.exe_name }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          ORIG_VERSION: ${{ steps.sync_version.outputs.orig_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "$env:VERSION".Trim()
+          $origVersion = "$env:ORIG_VERSION".Trim()
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $env:EXE_NAME).Path)
+          $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+
+          if (-not $text.Contains($version)) {
+            throw "Compiled binary $env:EXE_NAME does NOT contain expected version '$version'."
+          }
+
+          $uaIdx = $text.IndexOf("User-Agent: DesktopBuddyUpdater/")
+          if ($uaIdx -gt 0) {
+            $winStart = [Math]::Max(0, $uaIdx - 128)
+            $winLen = $uaIdx - $winStart
+            $window = $text.Substring($winStart, $winLen)
+            if ($origVersion -and $origVersion -ne $version -and $window.Contains($origVersion) -and -not $window.Contains($version)) {
+              throw "Compiled binary $env:EXE_NAME still embeds stale version '$origVersion' near updater User-Agent instead of '$version'."
+            }
+          }
+
+          Write-Host "Verified compiled binary $env:EXE_NAME embeds version '$version'."
 
       - name: Setup Node.js for Ed25519 signing
         uses: actions/setup-node@v4
